@@ -4207,7 +4207,1114 @@ clean:
 
 ---
 ## 9 多命令与 shell 调用方式
+这一节要解决一个新的问题：*Make 执行规则中的命令时，到底是怎样调用 Shell 的？*
 
+如果你理解了这一点，就能解释很多看起来很奇怪的问题：
+- 为什么 `cd src` 执行了，下一行 `pwd` 却回到了原目录？
+- 为什么上一行定义的 Shell 变量，下一行就消失了？
+- 为什么 Shell 变量 `$f` 必须写成 `$$f`？
+- 为什么 Bash 中能运行的命令，放进 Makefile 却报错？
+- `.ONESHELL` 到底改变了什么？
+
+我们从最基础的执行模型开始。
+### 9.1 每条命令一个独立的 Shell 进程
+#### 9.1.1 先理解什么是 Shell 进程
+你平时在 Linux 终端中执行命令：
+```bash
+pwd
+cd /home
+ls
+```
+
+实际上，你是在一个 Shell 进程中执行这些命令。
+
+例如，你打开 Ubuntu 终端，系统启动一个 Bash 或其他 Shell 进程。
+
+这个 Shell 负责：
+1. 接收你输入的命令。
+2. 解析命令。
+3. 启动相应程序。
+4. 管理环境变量、当前工作目录等 Shell 状态。
+
+例如：
+```bash
+cd /home
+pwd
+```
+
+执行结果：
+```bash
+/home
+```
+
+为什么？
+
+因为 `cd` 修改的是当前 Shell 进程的工作目录。
+
+第二条命令 `pwd` 仍然在同一个 Shell 进程中执行，所以它能看到目录变化。
+#### 9.1.2 Makefile 的执行方式不一样
+看下面这个 Makefile：
+```
+test:
+	cd src
+	pwd
+```
+
+你可能认为它等价于：
+```bash
+cd src
+pwd
+```
+
+但实际上不是。
+
+GNU Make 默认会对规则中的每一条命令分别启动一个 Shell。
+
+可以把它理解成：
+
+```
+/bin/sh -c "cd src"
+
+/bin/sh -c "pwd"
+```
+
+注意：这里启动了两个独立的 Shell 进程。
+![[Pasted image 20261219163034.png]]
+所以最终输出：
+```
+/home/me/demo
+```
+
+而不是：
+```
+/home/me/demo/src
+```
+
+*核心原因：每一行命令都有独立的 Shell 进程，它们的工作目录不会互相传递。*
+#### 9.1.3 从 C 语言角度理解
+你可以把它理解成进程之间的状态隔离。
+
+假设有两个独立进程：
+```
+进程 A                    进程 B
+  |                         |
+  | 当前目录 = demo          | 当前目录 = demo
+  |                         |
+  | cd src                  | pwd
+  |                         |
+  | 当前目录 = demo/src     | 当前目录仍然是 demo
+  |                         |
+  | 退出                    | 输出 demo
+```
+
+这与 C 语言中两个独立进程拥有各自的进程状态是类似的。
+
+不过需要注意：Make 启动的 Shell 子进程通常会继承父进程的初始工作目录和环境，但子进程修改自己的工作目录，不会反向修改 Make 或其他 Shell 的工作目录。
+
+这就是为什么不能把 Makefile 的多行命令，简单理解为在一个终端中依次输入多条命令。
+### 9.2 正确写法：让多条操作处于同一个 Shell
+既然每一行命令都有独立的 Shell，那么如果我们希望多条操作共享工作目录，应该怎么办？
+
+有两种常见方式。
+#### 9.2.1 使用 `&&`
+```
+test:
+	cd src && pwd
+```
+
+这里虽然有两个操作：
+```
+cd src
+pwd
+```
+
+但它们属于同一条 Make 命令。
+
+Make 启动一个 Shell：
+```bash
+/bin/sh -c "cd src && pwd"
+```
+
+因此两个操作在同一个 Shell 进程中执行。
+
+结果：
+```
+/home/me/demo/src
+```
+#### 9.2.2 使用`;`
+也可以写成：
+```
+test:
+	cd src; pwd
+```
+
+这里的分号表示：*前一个命令结束后，继续执行下一个命令。*
+
+所以：
+```bash
+cd src; pwd
+```
+
+同样可以输出：
+```
+/home/me/demo/src
+```
+#### 9.2.3 `;` 与 `&&` 的区别
+这是非常重要的知识点。
+
+假设我们执行：
+```
+cd nonexist
+rm -rf *
+```
+
+第一条命令失败，因为目录不存在。
+
+如果使用分号：
+```
+cd nonexist; rm -rf *
+```
+
+Shell 的执行逻辑是：
+1. 尝试进入 `nonexist`。
+2. 进入失败。
+3. 不管第一条命令是否成功，继续执行 `rm -rf *`。
+
+这可能造成严重后果。
+
+因为当前目录没有改变，删除操作仍然发生在原目录。
+
+如果使用 `&&`：
+```bash
+cd nonexist && rm -rf *
+```
+
+执行逻辑是：
+1. 尝试进入 `nonexist`。
+2. 进入失败。
+3. 不执行后面的 `rm -rf *`。
+
+对比：
+
+| 运算符    | 执行条件               |
+| ------ | ------------------ |
+| `;`    | 前一个命令结束后，无论成功失败都继续 |
+| `&&`   | 前一个命令成功，才执行后一个命令   |
+| `\|\|` | 前一个命令失败，才执行后一个命令   |
+再看一个例子：
+```bash
+mkdir build && cd build && pwd
+```
+
+只有前面的操作全部成功，才会继续向后执行。
+#### 9.2.4 使用反斜杠拆分长命令
+前面学过 Makefile 的续行。
+
+现在可以把它和 Shell 命令结合起来：
+```
+test:
+	cd src && \
+	pwd && \
+	ls
+```
+
+这里要特别注意：
+
+虽然写成了三行，但反斜杠把它们连接成了一条命令。
+
+Make 最终交给 Shell 的逻辑相当于：
+```bash
+cd src && pwd && ls
+```
+
+因此：
+- `cd` 修改当前 Shell 的工作目录。
+- `pwd` 在新目录中执行。
+- `ls` 也在新目录中执行。
+
+这就是使用续行连接多个 Shell 操作的意义。
+### 9.3 Shell 变量与 `$$`
+这一节是 Makefile 初学者最容易犯错的地方之一。
+
+因为这里同时存在两套变量系统：
+1. Makefile 自己的变量系统。
+2. Shell 自己的变量系统。
+
+它们都使用 `$`，但含义完全不同。
+#### 9.3.1 先认识 Shell 变量
+在 Bash 中，可以定义一个变量：
+```bash
+name="Tom"
+```
+
+然后使用：
+```bash
+echo $name
+```
+
+输出：
+```
+Tom
+```
+
+这里的 `$name` 是 Shell 的变量引用。
+
+Shell 还支持使用花括号：
+```bash
+echo ${name}
+```
+
+两种写法都可以。
+#### 9.3.2 Makefile 也使用 `$`
+例如：
+```
+CC = gcc
+```
+
+引用 Makefile 变量：
+```
+app:
+	$(CC) main.c -o app
+```
+
+这里的：
+```
+$(CC)
+```
+
+由 Make 处理。
+
+Make 会先把它展开：
+```bash
+gcc main.c -o app
+```
+
+然后交给 Shell 执行。
+
+问题来了：如果我们想在 Makefile 命令中使用 Shell 变量：
+```
+list:
+	for f in *.c; do echo $f; done
+```
+
+你可能认为 `$f` 会被 Shell 识别为变量。
+
+但是 Make 会先处理命令行中的 `$`。
+
+它看到：
+```
+$f
+```
+
+会将其解释为 Make 的单字符变量 `f`。
+
+由于 Makefile 中没有定义 `f`，所以它通常展开为空字符串。
+
+结果相当于：
+```
+for f in *.c; do echo ; done
+```
+
+这就出问题了。
+#### 9.3.3 为什么要写 `$$`？
+Makefile 使用一个特殊规则：
+
+如果想让一个 `$` 原样传递给 Shell，就需要在 Makefile 中写成 `$$`。
+
+例如：
+```
+list:
+	for f in *.c; do echo $$f; done
+```
+
+执行过程：
+![[Pasted image 20261219164128.png]]
+假设当前目录有：
+```
+main.c
+math.c
+util.c
+```
+
+执行：
+```bash
+make list
+```
+
+输出：
+```
+main.c
+math.c
+util.c
+```
+
+所以记住：
+
+| 想使用的变量          | Makefile 中的写法 | 最终交给 Shell |
+| --------------- | ------------- | ---------- |
+| Make 变量 `CC`    | `$(CC)`       | 展开后的变量值    |
+| Shell 变量 `f`    | `$$f`         | `$f`       |
+| Shell 变量 `name` | `$$name`      | `$name`    |
+| Shell PID       | `$$$$`        | `$$`       |
+### 9.4 为什么 `$$$$` 可以获取 Shell PID？
+在 Shell 中：
+```bash
+echo $$
+```
+
+这里的 `$$` 是一个特殊变量，表示当前 Shell 的进程 ID（PID）。
+
+但是在 Makefile 中，如果直接写：
+```
+pid:
+	echo $$
+```
+
+Make 会把 `$$` 转换为一个 `$`。
+
+传给 Shell 的是：
+```bash
+echo $
+```
+
+这并不是我们想要的结果。
+
+所以应该写：
+```
+pid:
+	echo $$$$
+```
+
+处理过程：
+```
+Makefile 中：$$$$
+       ↓ Make 展开
+Shell 中：$$
+       ↓ Shell 展开
+当前 Shell 的 PID
+```
+
+记忆口诀：想让 Shell 看见几个 `$`，Makefile 中就写几个 `$` 的两倍。
+### 9.5 Shell 变量不跨行
+理解了独立 Shell 进程后，这一节就很好理解了。
+
+看下面的例子：
+```
+x:
+	FOO=bar
+	echo $$FOO
+```
+
+你可能认为：第一行定义了 `FOO=bar`，第二行应该能够读取它。
+
+但实际上输出为空。
+#### 9.5.1 原因是什么？
+因为 Make 默认给每一行命令启动一个独立 Shell。
+
+第一行：
+```bash
+/bin/sh -c "FOO=bar"
+```
+
+Shell A 定义了变量：
+```bash
+FOO = bar
+```
+
+然后 Shell A 退出。
+
+第二行：
+```bash
+/bin/sh -c "echo $FOO"
+```
+
+Shell B 是一个新的进程。
+
+它没有继承 Shell A 内部定义的普通 Shell 变量。
+
+因此：
+```
+FOO = 未定义
+```
+
+输出为空。
+#### 9.5.2 正确写法一：使用分号
+```
+x:
+	FOO=bar; echo $$FOO
+```
+
+两个操作放在同一条命令中。
+
+所以它们使用同一个 Shell。
+
+输出：
+```
+bar
+```
+#### 9.5.3 正确写法二：使用反斜杠续行
+```
+x:
+	FOO=bar; \
+	echo $$FOO
+```
+
+这里仍然是一条 Shell 命令。
+
+最终相当于：
+```bash
+FOO=bar; echo $FOO
+```
+
+因此也能正常输出。
+
+注意：这里的 `FOO=bar` 是 Shell 变量赋值。如果写成 `FOO=bar command`，则属于给特定命令设置环境变量，语义有所不同。
+#### 9.5.4 这里还有一个值得理解的知识点
+为什么子进程能够继承父进程的环境变量，却不能继承父进程的普通 Shell 变量？
+
+因为它们不是同一种东西。
+
+例如：
+```bash
+FOO=bar
+```
+
+这是定义 Shell 变量。
+
+而：
+```bash
+export FOO=bar
+```
+
+除了定义变量，还将它标记为环境变量。
+
+子进程启动时，可以继承父进程的环境变量。
+例如：
+```bash
+export FOO=bar
+sh -c 'echo "$FOO"'
+```
+
+输出：
+```
+bar
+```
+
+但注意：即使使用 `export`，也不能让默认模式下 Makefile 的下一行自动获得上一行 Shell 的状态。
+
+因为下一行的 Shell 不是上一行 Shell 的子进程，而是 Make 另外启动的进程。
+
+这个区别非常重要。
+### 9.6 `.ONESHELL`：整个规则使用一个 Shell
+前面我们一直在讲：
+
+默认情况下，每条命令使用独立 Shell。
+
+那么，有没有办法改变这个行为？
+
+有。
+
+GNU Make 提供了一个特殊目标：
+```
+.ONESHELL:
+```
+
+它的意思是：*让每个规则中的所有命令行，都交给同一个 Shell 执行。*
+
+>[!NOTE]
+>注意：是每个规则一个 Shell，而不是整个 Makefile 只有一个 Shell。
+#### 9.6.1 不使用 `.ONESHELL`
+```
+test:
+	cd src
+	pwd
+	FOO=bar
+	echo $$FOO
+```
+
+默认情况下：
+
+| 命令           | Shell | 结果          |
+| ------------ | ----- | ----------- |
+| `cd src`     | A     | 只修改 A 的工作目录 |
+| `pwd`        | B     | 输出原目录       |
+| `FOO=bar`    | C     | 只在 C 中定义变量  |
+| `echo $$FOO` | D     | 输出空         |
+#### 9.6.2 使用 `.ONESHELL`
+```
+.ONESHELL:
+
+test:
+	cd src
+	pwd
+	FOO=bar
+	echo $$FOO
+```
+
+现在四条命令都在同一个 Shell 中执行。
+
+执行过程：
+```
+Shell 启动
+    |
+    |-- cd src
+    |      当前目录变成 src
+    |
+    |-- pwd
+    |      输出 src
+    |
+    |-- FOO=bar
+    |      定义变量
+    |
+    |-- echo $FOO
+           输出 bar
+    |
+Shell 退出
+```
+
+结果：
+```
+/home/me/demo/src
+bar
+```
+
+这就是 `.ONESHELL` 的作用。
+#### 9.6.3 `.ONESHELL` 的第一个副作用：命令前缀
+前面我们学过两个命令前缀：
+- `@`：不显示命令本身。
+- `-`：忽略该命令的错误。
+- `+`：即使在某些特殊执行模式下也强制执行命令。
+
+正常模式下：
+
+```
+test:
+	@echo hello
+	@echo world
+```
+
+两条命令都不会被回显。
+
+但是使用 `.ONESHELL` 后，Make 会把多行命令组合起来交给 Shell。
+
+此时，只有第一行的命令前缀具有正常的 Make 特殊前缀处理意义。
+
+例如：
+```
+.ONESHELL:
+
+test:
+	@echo hello
+	@echo world
+```
+
+在 GNU Make 的 POSIX Shell 识别规则下，后续行开头的这些特殊前缀可能会被 Make 移除。
+
+所以不要简单认为每一行的前缀仍然会像默认模式一样单独生效。
+#### 9.6.4 `.ONESHELL` 的第二个副作用：错误处理
+这是更加重要的一点。
+
+看下面的 Makefile：
+```
+.ONESHELL:
+
+test:
+	cd nonexist
+	echo "继续执行"
+```
+
+第一条命令执行失败：
+```
+cd nonexist
+```
+
+但是第二条命令仍然可能执行：
+```
+echo "继续执行"
+```
+
+为什么？
+因为 Make 现在只启动了一个 Shell。
+
+默认情况下，Shell 会继续执行后续命令。
+Make 最终主要根据整个 Shell 脚本的退出状态判断规则是否成功。
+这里最后一条 `echo` 执行成功，整个 Shell 可能返回成功状态。
+于是 Make 甚至可能认为这个目标执行成功了。
+
+这会造成一个很危险的问题：*前面的命令已经失败，但 Make 没有发现。*
+#### 9.6.5 使用 `set -e`
+可以在规则开头增加：
+```
+.ONESHELL:
+
+test:
+	set -e
+	cd nonexist
+	echo "继续执行"
+```
+
+`set -e` 的作用是：在符合其规则的情况下，Shell 遇到失败命令时退出。
+
+于是：
+```
+set -e
+   |
+   ↓
+cd nonexist
+   |
+   ↓
+执行失败
+   |
+   ↓
+Shell 退出
+   |
+   ↓
+Make 发现规则失败
+```
+
+第二条 `echo` 不会执行。
+
+不过，`set -e` 并不是绝对可靠的错误检测机制。它在 `if` 条件、循环、`&&`、`||` 等上下文中存在例外。
+
+如果使用 `.ONESHELL`，应该明确设计脚本的错误处理逻辑，而不是完全依赖 `set -e`。
+### 9.7 指定 Shell：`SHELL` 与 `.SHELLFLAGS`
+到这里，我们已经知道 Make 会调用 Shell。
+
+那么，它默认调用哪个 Shell？
+#### 9.7.1 Make 默认使用什么 Shell？
+在 Unix/Linux 环境中，GNU Make 默认使用：
+```bash
+/bin/sh
+```
+
+注意：它不一定是你平时打开终端时使用的 Shell。
+
+例如，你的终端可能使用：
+```bash
+/bin/bash
+```
+
+也可能使用：
+```bash
+/bin/zsh
+```
+
+但 Make 默认仍然可能使用：
+```bash
+/bin/sh
+```
+
+这两者不能混为一谈。
+#### 9.7.2 为什么 Bash 命令在 Makefile 中可能失败？
+因为 Bash 和 POSIX Shell 的语法并不完全相同。
+
+例如，Bash 支持：
+```bash
+for i in {1..3}; do
+	echo "$i"
+done
+```
+
+还支持：
+```bash
+[[ -f main.c ]]
+```
+
+但是 `/bin/sh` 不保证支持这些 Bash 特性。
+
+在 Ubuntu 中，`/bin/sh` 通常链接到 Dash。
+
+Dash 是一种轻量级 POSIX Shell，不是 Bash。
+
+因此下面的 Makefile 可能出现问题：
+```
+test:
+	for i in {1..3}; do echo $$i; done
+```
+
+如果使用 Dash，`{1..3}` 不会像 Bash 那样展开。
+#### 9.7.3 使用 `SHELL := /bin/bash`
+如果你需要 Bash 特性，可以指定：
+```
+SHELL := /bin/bash
+
+test:
+	for i in {1..3}; do echo $$i; done
+```
+
+这样 Make 就会使用 Bash 执行命令。
+
+这里的：
+```
+SHELL := /bin/bash
+```
+
+是 Makefile 变量赋值。
+
+为什么使用 `:=`？
+因为它是立即展开赋值。
+这里右边是固定字符串 `/bin/bash`，使用 `=` 也能得到相同结果。
+#### 9.7.4 为什么强调 SHELL 不从环境变量继承？
+这是 GNU Make 在 Unix/Linux 上的一个特殊行为。
+
+假设你在终端中执行：
+```bash
+export SHELL=/bin/bash
+make
+```
+
+GNU Make 通常不会因为环境变量 `SHELL` 是 `/bin/bash`，就自动改用 Bash。
+
+它默认仍然使用 `/bin/sh`。
+
+所以应该直接在 Makefile 中设置：
+```
+SHELL := /bin/bash
+```
+
+另外，Makefile 中设置的 `SHELL` 也不会自动作为普通环境变量传给 Shell 中执行的程序；如果确实需要导出，需要另外处理。
+#### 9.7.5 `.SHELLFLAGS` 是什么？
+除了指定 Shell，我们还可以指定启动 Shell 时使用的参数。
+
+例如：
+```
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+```
+
+这几个参数分别是什么意思？
+
+| 参数            | 作用                 |
+| ------------- | ------------------ |
+| `-e`          | 遇到符合规则的失败命令时退出     |
+| `-u`          | 使用未定义变量时产生错误       |
+| `-o pipefail` | 管道中任意命令失败，管道整体返回失败 |
+| `-c`          | 将后面的字符串作为命令执行      |
+例如：
+```bash
+false | true
+```
+
+默认情况下，管道的退出状态通常由最后一个命令决定。
+
+这里：
+- `false` 返回失败。
+- `true` 返回成功。
+
+所以整个管道默认返回成功。
+
+但是开启：
+```
+set -o pipefail
+```
+后，只要管道中有命令失败，整个管道就会返回失败。
+
+这对于复杂构建脚本非常有用。
+
+*推荐理解：*
+```
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+```
+
+意思是：让 Make 使用 Bash，并且在执行命令时开启一组比较严格的错误检查选项。
+
+>[!NOTE]
+>注意，`-o pipefail` 是 Bash 等部分 Shell 支持的选项，不是通用 POSIX Shell 选项。
+
+### 9.8 管道、重定向、通配符
+这一节主要讲的是：*Makefile 中的命令，实际上仍然是 Shell 命令，所以可以使用 Shell 提供的各种功能。*
+#### 9.8.1 管道 `|`
+例如：
+```
+count:
+	ls *.c | wc -l
+```
+
+这里出现了一个管道：
+```bash
+ls *.c | wc -l
+```
+
+它的作用是：
+1. `ls *.c` 列出当前目录中的 C 源文件。
+2. `|` 将前一个命令的标准输出连接到后一个命令的标准输入。
+3. `wc -l` 统计输入中的行数。
+
+假设目录中有 5 个 `.c` 文件：
+
+```
+5
+```
+
+这里的管道完全由 Shell 处理，Make 不负责理解 `|` 的具体含义。
+#### 9.8.2 重定向 `>`
+例如：
+```
+count:
+	ls *.c | wc -l > count.txt
+```
+
+这里：
+```
+> count.txt
+```
+
+表示将标准输出重定向到文件。
+
+原本：
+```bash
+ls *.c | wc -l
+```
+
+结果会输出到终端。
+
+增加重定向后：
+```bash
+ls *.c | wc -l > count.txt
+```
+
+结果会写入：
+```
+count.txt
+```
+
+常见的重定向符号：
+
+|符号|作用|
+|---|---|
+|`>`|覆盖写入|
+|`>>`|追加写入|
+|`<`|从文件读取输入|
+|`2>`|重定向标准错误|
+|`2>&1`|将标准错误重定向到标准输出当前指向的位置|
+
+例如：
+
+```
+build:
+	gcc main.c -o app 2> error.log
+```
+
+如果 GCC 输出错误信息，这些标准错误信息就会写入 `error.log`。
+#### 9.8.3 通配符 `*`
+在 Shell 中：
+```bash
+ls *.c
+```
+
+`*.c` 表示匹配当前目录下所有以 `.c` 结尾的文件名。
+
+例如：
+```
+main.c
+math.c
+util.c
+```
+
+Shell 会在执行命令前展开通配符。
+
+但是 Makefile 还有一个重要特点：*Make 自己也支持通配符展开。*
+
+需要区分两个处理者。
+##### 9.8.3.1 情况一：命令中的通配符
+```
+clean:
+	rm -f *.o
+```
+
+这里：
+```
+*.o
+```
+
+由 Shell 展开。
+
+假设目录中有：
+```
+main.o
+math.o
+util.o
+```
+
+Shell 最终执行的效果相当于：
+```bash
+rm -f main.o math.o util.o
+```
+##### 9.8.3.2 情况二：目标和依赖中的通配符
+```
+app: *.o
+```
+
+这里的 `*.o` 位于规则的依赖列表中。
+
+由 Make 负责展开，而不是 Shell。
+
+假设当前目录有：
+```
+main.o
+math.o
+util.o
+```
+
+Make 会将依赖列表展开为：
+```
+app: main.o math.o util.o
+```
+##### 9.8.3.3 情况三：变量定义中的通配符
+这里有一个容易混淆的地方。
+```
+OBJS = *.o
+```
+
+此时，Make 不会在定义变量的这一刻自动展开 `*.o`。
+
+变量值仍然是文本：
+```
+*.o
+```
+
+但是，如果后续将它放进规则的依赖列表：
+```
+OBJS = *.o
+
+app: $(OBJS)
+```
+
+GNU Make 在处理规则的依赖列表时，会进行通配符展开。
+
+如果你希望在变量定义阶段就主动进行通配符展开，可以使用：
+```
+OBJS := $(wildcard *.o)
+```
+
+这里的 `wildcard` 是 Make 内置函数。
+
+三种情况总结：
+
+|位置|谁负责展开|示例|
+|---|---|---|
+|Shell 命令中|Shell|`rm -f *.o`|
+|规则目标和依赖中|Make|`app: *.o`|
+|普通变量赋值时|默认不展开通配符|`OBJS = *.o`|
+|使用 `wildcard` 函数|Make|`OBJS := $(wildcard *.o)`|
+
+这几个规则一定要区分开。
+### 9.9 命令太长、太多：可读性建议
+最后这一节主要讲工程实践。
+
+Makefile 不仅要能运行，还应该容易阅读、维护。
+#### 9.9.1 多条命令应该合理组织
+例如：
+```
+install: app
+	install -d $(DESTDIR)/usr/bin
+	install -m 755 app $(DESTDIR)/usr/bin/app
+```
+
+这里有两条命令。
+
+第一条：
+```
+install -d $(DESTDIR)/usr/bin
+```
+
+创建目标目录。
+
+第二条：
+
+```
+install -m 755 app $(DESTDIR)/usr/bin/app
+```
+
+将编译好的程序安装到目标目录，并设置权限为 `755`。
+
+这里有几个值得认识的内容：
+
+| 内容           | 含义                    |
+| ------------ | --------------------- |
+| `install`    | Linux 常见的文件安装工具       |
+| `-d`         | 创建目录                  |
+| `-m 755`     | 设置文件权限                |
+| `$(DESTDIR)` | Make 变量，通常用于指定安装暂存根目录 |
+例如：
+```bash
+make install DESTDIR=/tmp/package
+```
+
+最终安装位置会以 `/tmp/package` 为根目录进行组织。
+
+这种方式在 Linux 软件打包、构建和安装中非常常见。
+#### 9.9.2 复杂 Shell 脚本不要全部塞进 Makefile
+例如：
+```
+deploy:
+	cd build && \
+	mkdir -p output && \
+	cp app output/ && \
+	chmod 755 output/app && \
+	echo "deploy complete"
+```
+
+虽然可以运行，但随着部署逻辑增加，Makefile 会越来越难维护。
+
+可以将复杂逻辑抽取到独立 Shell 脚本。
+
+例如项目结构：
+```
+project/
+├── src/
+├── scripts/
+│   └── deploy.sh
+├── build/
+└── Makefile
+```
+
+`deploy.sh`：
+```bash
+#!/bin/bash
+
+set -e
+
+mkdir -p output
+cp build/app output/
+chmod 755 output/app
+
+echo "deploy complete"
+```
+
+Makefile：
+```
+deploy:
+	bash scripts/deploy.sh
+```
+
+这样就把职责分开了：
+- Makefile：管理构建目标、依赖关系和构建流程。
+- Shell 脚本：处理复杂的命令执行逻辑。
+
+对于大型 C 项目，这种组织方式通常更容易维护。
+#### 9.9.3 使用 define 定义多行变量
+GNU Make 还提供了 `define`：
+```
+define DEPLOY_SCRIPT
+mkdir -p output
+cp build/app output/
+chmod 755 output/app
+endef
+```
+
+之后可以在规则中调用：
+```
+deploy:
+	$(DEPLOY_SCRIPT)
+```
+
+这里的 `define` 可以定义包含多行文本的变量。
+
+注意：这些内容最终仍然作为规则命令交给 Shell 执行，并不是 `define` 自己执行了 Shell 脚本。
+
+对于简单命令组合可以使用；对于复杂部署逻辑，我更推荐独立的 `.sh` 文件。
 
 ---
 ## 10 常见错误信息速查
@@ -4227,9 +5334,7 @@ clean:
 | `*** recipe commences before first target` | 同上(新版措辞) | |
 
 ---
-
 ## 11 综合示例:一个"够用"的小型 Makefile
-
 ```makefile
 # ---------- 基本配置 ----------
 .DEFAULT_GOAL := all
@@ -4273,20 +5378,17 @@ make -B         # 强制重建
 ```
 
 ---
-
 ## 12 本章小结
-
-1. 规则 = `目标: 依赖` + **Tab 缩进**的命令;make 按**时间戳**比较决定是否执行。
+1. 规则 = `目标: 依赖` + Tab 缩进的命令;make 按*时间戳*比较决定是否执行。
 2. 默认目标是第一个目标,惯例写 `all`;也可用 `.DEFAULT_GOAL`。
 3. 不对应文件的目标必须声明为 `.PHONY`(`all`、`clean`、`install`、`test`...)。
 4. 命令前缀:`@` 不回显、`-` 忽略错误、`+` 在 `-n` 下仍执行。
-5. **每行命令一个独立 shell**:`cd` 与变量不跨行,要么写同一行(`&&`、`\`),要么 `.ONESHELL`;传给 shell 的 `$` 要写 `$$`。
+5. *每行命令一个独立 shell*:`cd` 与变量不跨行,要么写同一行(`&&`、`\`),要么 `.ONESHELL`;传给 shell 的 `$` 要写 `$$`。
 6. 默认 shell 是 `/bin/sh`;用 bash 特性需显式设置 `SHELL`。
 7. 常用调试组合:`make -n`、`make -p`、`make --debug=b`、`make -d`。
 8. 建议开启 `.DELETE_ON_ERROR:`,避免失败后残留不完整的目标文件被当作最新。
 
 ## 13 练习
-
 1. 手写第 3.2.2 节的 v2 Makefile,依次执行 `make`、`touch include/mathutils.h && make`、`touch src/main.c && make`,说明每次重编了什么。
 2. 故意把一条命令的 Tab 换成空格,看错误信息;用 `cat -A` 找出问题。
 3. 创建名为 `clean` 的文件,验证没有 `.PHONY` 时 `make clean` 失效;加上 `.PHONY` 后恢复。
@@ -4299,7 +5401,6 @@ make -B         # 强制重建
 10. (思考)为什么命令没有真正生成目标文件会导致每次都重建?在什么场景下会遇到(提示:`touch` 之外的"标记文件"用法)?
 
 ## 14 速查卡
-
 ```makefile
 目标: 依赖1 依赖2          # 规则(命令必须 Tab 缩进)
 	命令
