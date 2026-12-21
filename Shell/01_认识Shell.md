@@ -2090,6 +2090,185 @@ chmod +x hello.py
 直接执行。
 
 这说明 Shebang 是操作系统支持的一种脚本执行机制，而不只是 Bash 的语法。
+### 8.4 为什么 `bash hello.sh` 会忽略 Shebang？
+这是一个很值得理解的问题。
+
+假设文件内容是：
+```bash
+#!/bin/bash
+
+echo "Hello"
+```
+
+现在执行：
+```bash
+bash hello.sh
+```
+
+实际发生的是：
+1. 操作系统启动 Bash。
+2. Bash 打开 `hello.sh`。
+3. Bash 读取第一行。
+4. Bash 发现第一行以 `#` 开头。
+5. Bash 将其作为注释处理。
+6. Bash 继续执行后面的命令。
+
+所以：
+```bash
+#!/bin/bash
+```
+
+对这次执行没有决定解释器的作用。
+
+因为解释器已经由你明确指定了：
+```bash
+bash hello.sh
+```
+
+可以通过下面的实验理解：
+
+创建 `test.sh`：
+```bash
+#!/bin/sh
+
+echo "Current Shell: $0"
+
+echo "Hello"
+```
+
+然后执行：
+```bash
+bash test.sh
+```
+
+再执行：
+```bash
+sh test.sh
+```
+
+虽然文件第一行写的是：
+```bash
+#!/bin/sh
+```
+
+但是第一次仍然由 Bash 读取，第二次由 sh 读取。
+
+这就证明了：*使用解释器运行脚本时，实际使用哪个解释器，由你执行命令时指定，而不是由 Shebang 决定。*
+### 8.5 常见报错深入理解
+#### 8.5.1 Permission denied
+例如：
+```bash
+./hello.sh
+```
+
+输出：
+```
+Permission denied
+```
+
+通常是因为没有执行权限。
+
+检查：
+```bash
+ls -l hello.sh
+```
+
+如果输出：
+```
+-rw-r--r-- 1 user user 42 Dec 20 hello.sh
+```
+
+可以看到没有 `x`。
+
+解决：
+```bash
+chmod +x hello.sh
+```
+
+然后：
+```bash
+./hello.sh
+```
+
+>[!NOTE]
+>注意：即使有执行权限，也可能因为所在文件系统设置了 `noexec` 等限制而无法直接执行。
+#### 8.5.2 command not found
+例如：
+```bash
+hello.sh
+```
+
+输出：
+```
+bash: hello.sh: command not found
+```
+
+可能原因：当前目录不在 PATH 中。
+
+解决：
+```bash
+./hello.sh
+```
+
+这里的 `./` 明确表示当前目录。
+#### 8.5.3 bad interpreter
+例如：
+```
+bash: ./hello.sh: bad interpreter: No such file or directory
+```
+
+可能原因之一：
+Shebang 指定的解释器路径不存在。
+
+例如：
+```bash
+#!/abc/bash
+```
+
+系统找不到 `/abc/bash`。
+
+另一种常见原因是 Windows 和 Linux 的换行符不同。
+
+*CRLF 和 LF*
+Windows 通常使用：
+```
+CRLF
+```
+
+Linux 通常使用：
+```
+LF
+```
+
+如果你在 Windows 中创建脚本，然后直接放到 Linux 中执行，可能出现换行符问题。
+
+例如：
+```bash
+#!/bin/bash
+```
+
+在 Windows CRLF 格式下，实际字节结构类似：
+```bash
+#! /bin/bash\r\n
+```
+
+其中 `\r` 是回车符。
+
+在某些情况下，内核会把 `\r` 也当作解释器路径的一部分，导致找不到解释器。
+
+可以使用：
+```bash
+file hello.sh
+```
+
+查看文件格式。
+
+如果确认是 CRLF，可以转换：
+```bash
+dos2unix hello.sh
+```
+
+如果没有安装 `dos2unix`，也可以使用其他文本工具转换。
 
 ## 9. 综合例子：一个会读参数的脚本
 新建 `args.sh`：
